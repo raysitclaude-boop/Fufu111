@@ -37,6 +37,9 @@ input[type=search],input[type=password]{width:100%;padding:11px 13px;border-radi
 .subtabs{display:flex;gap:6px;margin:8px 0 10px;background:var(--card);border:1px solid var(--line);border-radius:10px;padding:4px}
 .subtabs button{flex:1;padding:8px 4px;border:0;border-radius:7px;background:none;color:var(--dim);font-size:12.5px;font-weight:600;cursor:pointer}
 .subtabs button.on{background:var(--bg);color:var(--acc)}
+.quick-guide summary{cursor:pointer;font-weight:700;padding:3px 0}
+.quick-guide summary small{display:block;margin:3px 0 0 16px;font-weight:400}
+.quick-guide[open] summary{margin-bottom:10px;color:var(--acc)}
 table{width:100%;border-collapse:collapse;font-size:12.5px;margin:6px 0}
 td,th{border:1px solid var(--line);padding:4px 6px;text-align:left;vertical-align:top}
 th{color:var(--dim);font-weight:600}
@@ -118,8 +121,8 @@ details.proc .body{padding:6px 14px 14px}
   <input type="text" id="uname" placeholder="Name (personal account)" autocomplete="username" autocapitalize="words" autocorrect="off">
   <input type="password" id="pw" placeholder="Password" autocomplete="current-password">
   <label class="rem"><input type="checkbox" id="rem"> Remember on this device</label>
-  <div class="err" id="gerr"></div>
-  <button onclick="unlock()">Unlock</button>
+  <div class="err" id="gerr" role="status"></div>
+  <button id="unlock-button" onclick="unlock()">Unlock</button>
 </div>
 <header><h1>🧰 FUJI Field</h1><div><span id="syncb" onclick="go('outbox')"></span><span id="asof"></span></div></header>
 <main id="view"></main>
@@ -259,52 +262,104 @@ async function deriveKey(pw,salt){
   const km=await crypto.subtle.importKey('raw',new TextEncoder().encode(pw),'PBKDF2',false,['deriveKey']);
   return crypto.subtle.deriveKey({name:'PBKDF2',salt,iterations:150000,hash:'SHA-256'},km,{name:'AES-GCM',length:256},false,['decrypt']);
 }
+async function readLoginFile(file,format,options){
+  const controller=new AbortController();
+  const timer=setTimeout(()=>controller.abort(),25000);
+  try{
+    const r=await fetch(file,{...options,signal:controller.signal});
+    if(r.status===404)throw new Error('missing');
+    if(!r.ok||/text\/html/i.test(r.headers.get('content-type')||''))throw new Error('unavailable');
+    return await r[format]();
+  }catch(e){
+    if(e.message==='missing')throw e;
+    throw new Error('unavailable');
+  }finally{clearTimeout(timer);}
+}
 async function tryDecrypt(file,pw){
-  const r=await fetch(file); if(!r.ok)throw new Error('fetch');
-  const b=new Uint8Array(await r.arrayBuffer()), salt=b.slice(0,16), iv=b.slice(16,28), ct=b.slice(28);
+  const b=new Uint8Array(await readLoginFile(file,'arrayBuffer'));
+  if(b.length<=44)throw new Error('unavailable');
+  const salt=b.slice(0,16), iv=b.slice(16,28), ct=b.slice(28);
   const key=await deriveKey(pw,salt);
-  const pt=await crypto.subtle.decrypt({name:'AES-GCM',iv},key,ct);
-  return JSON.parse(new TextDecoder().decode(pt));
+  let pt;
+  try{pt=await crypto.subtle.decrypt({name:'AES-GCM',iv},key,ct);}
+  catch(e){throw new Error('badpw');}
+  try{return JSON.parse(new TextDecoder().decode(pt));}
+  catch(e){throw new Error('unavailable');}
 }
 // v5.13 personal account: users.json[name] = b64(salt16||iv12||AES-GCM(PBKDF2(pw), {name,k,tok})); k opens datae.enc (iv12||ct)
 async function personalLogin(un,pw,fo){   // fo = fetch options; {cache:'reload'} bypasses a stale cache
-  const NOSET=new Error('noset'), r=await fetch('users.json',fo); if(!r.ok)throw NOSET;
-  const uj=await r.json(), ent=(uj.users||{})[un.toLowerCase()]; if(!ent)throw new Error('badpw');   // unknown name = same message as wrong password
+  const uj=await readLoginFile('users.json','json',fo);
+  if(!uj?.users||typeof uj.users!=='object')throw new Error('unavailable');
+  const ent=uj.users[un.toLowerCase()]; if(!ent)throw new Error('badpw');
   const b=Uint8Array.from(atob(ent),c=>c.charCodeAt(0));
   const km=await crypto.subtle.importKey('raw',new TextEncoder().encode(pw),'PBKDF2',false,['deriveKey']);
   const wk=await crypto.subtle.deriveKey({name:'PBKDF2',salt:b.slice(0,16),iterations:uj.iter||150000,hash:'SHA-256'},km,{name:'AES-GCM',length:256},false,['decrypt']);
   let pay; try{ pay=JSON.parse(new TextDecoder().decode(await crypto.subtle.decrypt({name:'AES-GCM',iv:b.slice(16,28)},wk,b.slice(28)))); }catch(e){ throw new Error('badpw'); }
-  const e2=await fetch('datae.enc',fo); if(!e2.ok)throw NOSET;
-  const d=new Uint8Array(await e2.arrayBuffer()); let db;
+  const d=new Uint8Array(await readLoginFile('datae.enc','arrayBuffer',fo));
+  if(d.length<=28)throw new Error('unavailable');
+  let db;
   try{ const K=await crypto.subtle.importKey('raw',Uint8Array.from(atob(pay.k),c=>c.charCodeAt(0)),'AES-GCM',false,['decrypt']);
     db=JSON.parse(new TextDecoder().decode(await crypto.subtle.decrypt({name:'AES-GCM',iv:d.slice(0,12)},K,d.slice(12)))); }
   catch(e){ throw new Error('stale'); }   // users.json and datae.enc from different builds (mid-deploy / stale cache)
   db.user=pay.name; db.utok=pay.tok; return db;
 }
-async function unlock(){
-  $('gerr').textContent='';
-  const pw=$('pw').value, un=$('uname').value.trim();
+async function loginData(un,pw){
   if(un){
-    try{
-      try{ DB=await personalLogin(un,pw); }
-      catch(e){ if(e.message!=='stale')throw e; DB=await personalLogin(un,pw,{cache:'reload'}); }   // one retry, both files re-fetched from the network
-    }catch(e){ DB=null; $('gerr').textContent=e.message==='noset'?'Personal accounts are not set up yet — use the team password.':e.message==='stale'?'Data is updating — try again in a few minutes.':'Unknown name or wrong password.'; return; }
-    localStorage.setItem(NAME_LS,DB.user);
-    if($('rem').checked){localStorage.setItem('fw_pw',pw);localStorage.setItem('fw_user',un);}
-    else{localStorage.removeItem('fw_pw');localStorage.removeItem('fw_user');}
-  }else{
-    try{ DB=await tryDecrypt('data.enc',pw); }
+    try{return await personalLogin(un,pw);}
     catch(e){
-      try{ DB=await tryDecrypt('dataw.enc',pw); }
-      catch(e2){ $('gerr').textContent='Wrong password (or data not reachable).'; return; }
+      if(e.message!=='stale')throw e;
+      return personalLogin(un,pw,{cache:'reload'});
     }
-    if($('rem').checked){localStorage.setItem('fw_pw',pw);localStorage.removeItem('fw_user');}
-    else{localStorage.removeItem('fw_pw');localStorage.removeItem('fw_user');}
   }
-  boot();
+  try{return await tryDecrypt('data.enc',pw);}
+  catch(adminError){
+    try{return await tryDecrypt('dataw.enc',pw);}
+    catch(workerError){
+      const errors=[adminError.message,workerError.message];
+      if(errors.includes('badpw')&&errors.every(code=>code==='badpw'||code==='missing'))throw new Error('badpw');
+      throw new Error('unavailable');
+    }
+  }
 }
-async function tryRemembered(){const pw=localStorage.getItem('fw_pw');if(!pw)return;$('pw').value=pw;$('uname').value=localStorage.getItem('fw_user')||'';$('rem').checked=true;await unlock();}
-const APP_VER='v5.15';
+async function unlock(){
+  const button=$('unlock-button'), status=$('gerr');
+  if(button.disabled)return;
+  if(!globalThis.crypto?.subtle){status.textContent='Open the HTTPS app link in Safari or Chrome.';return;}
+  const pw=$('pw').value, un=$('uname').value.trim();
+  button.disabled=true;
+  status.textContent='Loading app data…';
+  try{
+    DB=await loginData(un,pw);
+    try{
+      if(DB.user)localStorage.setItem(NAME_LS,DB.user);
+      if($('rem').checked)localStorage.setItem('fw_pw',pw);
+      else localStorage.removeItem('fw_pw');
+      if($('rem').checked&&un)localStorage.setItem('fw_user',un);
+      else localStorage.removeItem('fw_user');
+    }catch(e){throw new Error('storage');}
+    status.textContent='';
+    boot();
+  }catch(e){
+    DB=null;
+    const messages={
+      badpw:un?'Unknown name or wrong password.':'Wrong team password.',
+      stale:'The account and app data are from different updates. Reconnect and try again.',
+      storage:'Browser storage is unavailable. Open the app in a regular Safari or Chrome tab.',
+      missing:'The personal sign-in files are unavailable. Try again online or ask your app administrator.'
+    };
+    status.textContent=messages[e.message]||'App data could not load. Try a stable connection, then tap Unlock again.';
+  }finally{button.disabled=false;}
+}
+function tryRemembered(){
+  try{
+    const pw=localStorage.getItem('fw_pw'); if(!pw)return;
+    $('pw').value=pw;
+    $('uname').value=localStorage.getItem('fw_user')||'';
+    $('rem').checked=true;
+  }catch(e){return;}
+  return unlock();
+}
+const APP_VER='v5.16';
 // --- HA cluster names -------------------------------------------------------
 // The official HA list has 6 clusters; Hong Kong East and Hong Kong West were
 // merged into Hong Kong Island. Old bundles cached on a phone may still carry
@@ -359,7 +414,7 @@ function boot(){
   // normalise engineer names once, so old bundles are fixed without a rebuild
   DB.pm.forEach(x=>{x.pic=canonList(x.pic);x.apic=canonList(x.apic);x.chk=canonList(x.chk);});
   DB.svc.forEach(s=>{s.pic=canonList(s.pic);});
-  if(ROLE==='worker')['analysis'].forEach(k=>{const b=$('nb-'+k);if(b)b.style.display='none';});   // v5.14: worker sees Fix › By Symptom (CM-derived only; bundle unchanged)
+  if(ROLE==='worker')['analysis'].forEach(k=>{const b=$('nb-'+k);if(b)b.style.display='none';});
   if(ROLE==='engineer')['analysis'].forEach(k=>{const b=$('nb-'+k);if(b)b.style.display='none';});   // v5.13: personal accounts get Fix, not Analysis
   $('asof').textContent=APP_VER+' · Data: '+DB.asof+(DB.user?' · 👤 '+DB.user:'');
   updateSyncBadge();flushOutbox();
@@ -822,20 +877,54 @@ function submitInfo(sn){
 }
 
 // ==================================================================
-//  FIX  →  sub-tabs: Symptom | Error Codes | Procedures
+//  FIX  →  sub-tabs: Symptom | Quick Guides | Error Codes | Procedures
 // ==================================================================
 function fix(){
-  if(ROLE==='worker'){   // v5.14: worker bundle has no manual tables / procedures -> By Symptom only
-    fixTab='symptom';
-    V().innerHTML=`<div class="subtabs"><button class="on">🩺 By Symptom</button></div><div id=fixbody></div>`;
-    fixSymptom(); return;
-  }
-  V().innerHTML=`<div class="subtabs">
-     <button class="${fixTab==='symptom'?'on':''}" onclick="fixTab='symptom';fix()">🩺 By Symptom</button>
-     <button class="${fixTab==='errors'?'on':''}" onclick="fixTab='errors';fix()">🔢 Error Codes</button>
-     <button class="${fixTab==='proc'?'on':''}" onclick="fixTab='proc';fix()">📋 Procedures</button>
-   </div><div id=fixbody></div>`;
-  ({symptom:fixSymptom,errors:fixErrors,proc:fixProc})[fixTab]();
+  const tabs=[['symptom','🩺 By Symptom',fixSymptom],['quick','Quick Guides',fixQuickGuides]];
+  if(ROLE!=='worker')tabs.push(['errors','🔢 Error Codes',fixErrors],['proc','📋 Procedures',fixProc]);
+  const selected=tabs.find(([id])=>id===fixTab)||tabs[0];
+  fixTab=selected[0];
+  V().innerHTML=`<div class="subtabs">${tabs.map(([id,label])=>
+    `<button class="${fixTab===id?'on':''}" aria-pressed="${fixTab===id}" onclick="fixTab='${id}';fix()">${label}</button>`
+  ).join('')}</div><div id=fixbody></div>`;
+  selected[2]();
+}
+// These short field checklists ship with the app shell and work offline.
+function fixQuickGuides(){
+  $('fixbody').innerHTML=`
+    <details class="card quick-guide">
+      <summary>MC settings <small class="dim">FDR nano · panel connects, then the image is delayed or missing</small></summary>
+      <div class="md">
+        <ol>
+          <li>Before rebooting, save the MC and Windows events for the failed shot and a successful retry. Check the full event text. On Nano, <code>12243</code> can occur during image transfer or the exposure sequence.</li>
+          <li>In DR Maintenance Software, open <strong>Config Setting → MC Setting</strong>. Save a configuration backup and confirm the installed shot-signal setup against its commissioning record.</li>
+          <li>For the standard integrated FDR nano (DR-XD 1000), check <code>AUTO DETECT = OFF</code> first. Check <code>READ MODE = 2</code> and the <code>1.2 s</code> Mode 2 reference separately. Confirm the approved configuration before changing a nonstandard setup.</li>
+          <li>After an approved correction, confirm READY and use repeated nonclinical service tests to verify first-attempt image receipt with each affected panel. If the fault persists, compare wired transfer through the supported DR slot with wireless transfer.</li>
+        </ol>
+      </div>
+    </details>
+    <details class="card quick-guide">
+      <summary>Access point (AP) <small class="dim">Wireless connection drops or a panel fails to join after an AP swap</small></summary>
+      <div class="md">
+        <ol>
+          <li>Preserve the AP log before resetting it. Match the fault time to AP restarts, uplink drops, client reconnects or DFS channel changes. Check power and Ethernet, including anything reused during a swap.</li>
+          <li>Identify the physical AP and confirm which BSSID the detector actually joins. Compare the console profile, detector profile and physical AP for SSID, channel, security mode and the approved IP/subnet plan. Compare settings in the service tools and keep keys out of notes.</li>
+          <li>Compare wired operation with wireless operation. If several panels pass wired testing but fail over Wi-Fi, investigate the common AP path. If one panel drops, compare its power and wireless link with a known-good panel where available.</li>
+          <li>Repeat the test in the failing position. Use the installed panel model’s wireless-speed check and verify first-attempt image receipt under approved nonclinical service conditions.</li>
+        </ol>
+      </div>
+    </details>
+    <details class="card quick-guide">
+      <summary>Detector disconnection <small class="dim">Choose the first failed stage before swapping parts</small></summary>
+      <div class="md">
+        <ol>
+          <li><strong>Startup or 10753 on Nano.</strong> Start with the MC–MP/GNC link, including MP power and the console network events. Check the actual topology before testing the direct Ethernet path or the older USB/RNDIS path through the AP.</li>
+          <li><strong>Idle drop or 11240 on Nano.</strong> Check whether the battery was removed at the same time. Compare the detector connection and signal history with the AP log. Check one-panel versus all-panel behavior and use the AP guide for a wireless-only fault.</li>
+          <li><strong>READY, exposure or first image receipt.</strong> If the panel was connected up to the shot, start with the MC settings guide. Capture the exact code, message and failure time. Compare a failed attempt with a successful retry.</li>
+          <li>Reproduce the original condition with the affected panels during approved nonclinical testing. Verify first-attempt image receipt and check the logs for recurrence before returning the system to use.</li>
+        </ol>
+      </div>
+    </details>`;
 }
 // --- 1) By Symptom (symptom index + Solution Cards + guides + manual + past cases) ---
 // Manual-DB key -> display label (mirrors build/pull_notion.py MANUAL_DBS; the
@@ -2141,16 +2230,18 @@ function histSearch(){
 (function(){
   const isIOS=/iPhone|iPad|iPod/.test(navigator.userAgent);
   const standalone=navigator.standalone===true||matchMedia('(display-mode: standalone)').matches;
-  if(isIOS&&!standalone&&!localStorage.getItem('fw_iosbn')){
-    const d=document.createElement('div'); d.id='iosbanner';
-    d.innerHTML=`📲 <b>Install as an app:</b> tap <b>Share</b> → <b>Add to Home Screen</b>. Then open it from the icon and enter the password once — it works offline after that. <span style="color:var(--acc);cursor:pointer" onclick="localStorage.setItem('fw_iosbn','1');this.parentNode.remove()">Dismiss</span>`;
-    document.body.insertBefore(d,document.querySelector('main'));
-  }
+  if(!isIOS||standalone)return;
+  try{if(localStorage.getItem('fw_iosbn'))return;}catch(e){return;}
+  const d=document.createElement('div'); d.id='iosbanner';
+  d.innerHTML=`📲 <b>Install as an app:</b> tap <b>Share</b> → <b>Add to Home Screen</b>. Open from the icon and sign in online before using it offline. <span style="color:var(--acc);cursor:pointer" onclick="localStorage.setItem('fw_iosbn','1');this.parentNode.remove()">Dismiss</span>`;
+  document.body.insertBefore(d,document.querySelector('main'));
 })();
 window.addEventListener('online',flushOutbox);
 document.addEventListener('visibilitychange',()=>{if(!document.hidden){flushOutbox();refreshVisits(true);}});
 
-if('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js');
+if('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(()=>{
+  console.warn('FUJI Field offline setup is unavailable.');
+});
 tryRemembered();
 </script>
 </body>
